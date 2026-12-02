@@ -1,0 +1,165 @@
+diff --git a/sys/netgraph/bluetooth/include/ng_l2cap.h b/sys/netgraph/bluetooth/include/ng_l2cap.h
+index 416db51e1..5cae9d169 100644
+--- a/sys/netgraph/bluetooth/include/ng_l2cap.h
++++ b/sys/netgraph/bluetooth/include/ng_l2cap.h
+@@ -359,6 +359,16 @@ typedef struct {
+ #define NG_L2CAP_L2CA_IDTYPE_ATT  1
+ #define NG_L2CAP_L2CA_IDTYPE_LE  2
+ #define NG_L2CAP_L2CA_IDTYPE_SMP  3
++
++/* L2CA_FixedInd */
++#define NGM_L2CAP_L2CA_FIXED_IND	0x93
++/* L2CAP -> Upper */
++typedef struct {
++	bdaddr_t	bdaddr;     /* remote unit address */
++	u_int16_t	con_handle; /* connection handle */
++	u_int8_t	linktype;   /* link type */
++} ng_l2cap_l2ca_fixed_ind_ip;
++/* No output parameters */
+ /* L2CA_Connect */
+ #define NGM_L2CAP_L2CA_CON		0x80
+ /* Upper -> L2CAP */
+diff --git a/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c b/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c
+index 4647bd255..bd7f023d2 100644
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c
+@@ -136,6 +136,36 @@ ng_l2cap_lp_con_req(ng_l2cap_p l2cap, bdaddr_p bdaddr, int type)
+  * process event.
+  */
+ 
++/*
++ * Create the LE fixed channels (ATT and SMP) for a newly established
++ * LE connection. Fixed channels exist implicitly once an LE link is
++ * up, but the stack only ever created them for locally initiated
++ * socket connects, so an accepted connection had none and inbound
++ * ATT/SMP data was silently dropped in ng_l2cap_l2ca_receive().
++ * Guarded by ng_l2cap_chan_by_conhandle() so a channel is never
++ * duplicated for the same connection.
++ */
++static void
++ng_l2cap_create_fixed_chans(ng_l2cap_p l2cap, ng_l2cap_con_p con)
++{
++	ng_l2cap_chan_p	ch = NULL;
++
++	if (ng_l2cap_chan_by_conhandle(l2cap, NG_L2CAP_ATT_CID,
++	    con->con_handle) == NULL) {
++		ch = ng_l2cap_new_chan(l2cap, con, 0,
++		    NG_L2CAP_L2CA_IDTYPE_ATT);
++		if (ch != NULL)
++			ch->state = NG_L2CAP_OPEN;
++	}
++	if (ng_l2cap_chan_by_conhandle(l2cap, NG_L2CAP_SMP_CID,
++	    con->con_handle) == NULL) {
++		ch = ng_l2cap_new_chan(l2cap, con, 0,
++		    NG_L2CAP_L2CA_IDTYPE_SMP);
++		if (ch != NULL)
++			ch->state = NG_L2CAP_OPEN;
++	}
++}
++
+ int
+ ng_l2cap_lp_con_cfm(ng_l2cap_p l2cap, struct ng_mesg *msg)
+ {
+@@ -187,6 +217,18 @@ ng_l2cap_lp_con_cfm(ng_l2cap_p l2cap, struct ng_mesg *msg)
+ 	if (ep->status == 0) {
+ 		con->state = NG_L2CAP_CON_OPEN;
+ 		con->con_handle = ep->con_handle;
++		if (con->linktype != NG_HCI_LINK_ACL) {
++			ng_l2cap_create_fixed_chans(l2cap, con);
++			/*
++			 * For an accepted connection, tell the upper layer
++			 * the fixed channels exist so a listening socket
++			 * can accept it. A locally initiated connection
++			 * already has a waiting socket and must not be
++			 * announced.
++			 */
++			if ((con->flags & NG_L2CAP_CON_OUTGOING) == 0)
++				ng_l2cap_l2ca_fixed_ind(con);
++		}
+ 		ng_l2cap_lp_deliver(con);
+ 	} else /* Negative confirmation - remove connection descriptor */
+ 		ng_l2cap_con_fail(con, ep->status);
+@@ -260,7 +302,7 @@ ng_l2cap_lp_con_ind(ng_l2cap_p l2cap, struct ng_mesg *msg)
+ 
+ 	rp = (ng_hci_lp_con_rsp_ep *)(rsp->data);
+ 	rp->status = 0x00; /* accept connection */
+-	rp->link_type = NG_HCI_LINK_ACL;
++	rp->link_type = ep->link_type;
+ 	bcopy(&ep->bdaddr, &rp->bdaddr, sizeof(rp->bdaddr));
+ 
+ 	con->state = NG_L2CAP_W4_LP_CON_CFM;
+diff --git a/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.c b/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.c
+index 02674bf6f..b328d11fd 100644
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.c
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.c
+@@ -463,6 +463,50 @@ ng_l2cap_l2ca_con_ind(ng_l2cap_chan_p ch)
+ 	return (error);
+ } /* ng_l2cap_l2ca_con_ind */
+ 
++/*
++ * Send L2CA_FixedInd message to the upper layer protocol. An LE
++ * connection has been established and its fixed channels (ATT and
++ * SMP) created. Fixed channels have no signalling exchange, so the
++ * upper layer cannot learn about the connection from an L2CA
++ * ConnectInd; this indication is how a listening socket finds out
++ * there is a connection to accept.
++ */
++
++int
++ng_l2cap_l2ca_fixed_ind(ng_l2cap_con_p con)
++{
++	ng_l2cap_p			 l2cap = con->l2cap;
++	struct ng_mesg			*msg = NULL;
++	ng_l2cap_l2ca_fixed_ind_ip	*ip = NULL;
++	int				 error = 0;
++
++	/* Check if upstream hook is connected and valid */
++	if (l2cap->l2c == NULL || NG_HOOK_NOT_VALID(l2cap->l2c)) {
++		NG_L2CAP_ERR(
++"%s: %s - unable to send L2CA_FixedInd message. Hook is not connected or valid, con_handle=%d\n",
++			__func__, NG_NODE_NAME(l2cap->node), con->con_handle);
++
++		return (ENOTCONN);
++	}
++
++	/* Create and send L2CA_FixedInd message */
++	NG_MKMESSAGE(msg, NGM_L2CAP_COOKIE, NGM_L2CAP_L2CA_FIXED_IND,
++		sizeof(*ip), M_NOWAIT);
++	if (msg == NULL)
++		error = ENOMEM;
++	else {
++		ip = (ng_l2cap_l2ca_fixed_ind_ip *)(msg->data);
++
++		bcopy(&con->remote, &ip->bdaddr, sizeof(ip->bdaddr));
++		ip->con_handle = con->con_handle;
++		ip->linktype = con->linktype;
++
++		NG_SEND_MSG_HOOK(error, l2cap->node, msg, l2cap->l2c, 0);
++	}
++
++	return (error);
++} /* ng_l2cap_l2ca_fixed_ind */
++
+ /*
+  * Process L2CA_Config request from the upper layer protocol
+  */
+@@ -1065,6 +1109,7 @@ ng_l2cap_l2ca_receive(ng_l2cap_con_p con)
+ 	 * to the upper layer protocol.
+ 	 */
+ 
++
+ 	/* Check if upstream hook is connected and valid */
+ 	if (l2cap->l2c == NULL || NG_HOOK_NOT_VALID(l2cap->l2c)) {
+ 		NG_L2CAP_ERR(
+diff --git a/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.h b/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.h
+index 5dc9bc79f..0f68607ff 100644
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.h
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_ulpi.h
+@@ -40,6 +40,7 @@ int ng_l2cap_l2ca_con_rsp    (ng_l2cap_chan_p, u_int32_t, u_int16_t, u_int16_t);
+ int ng_l2cap_l2ca_con_rsp_req (ng_l2cap_p, struct ng_mesg *);
+ int ng_l2cap_l2ca_con_rsp_rsp (ng_l2cap_chan_p, u_int32_t, u_int16_t);
+ int ng_l2cap_l2ca_con_ind     (ng_l2cap_chan_p);
++int ng_l2cap_l2ca_fixed_ind   (ng_l2cap_con_p);
+ 
+ int ng_l2cap_l2ca_cfg_req     (ng_l2cap_p, struct ng_mesg *);
+ int ng_l2cap_l2ca_cfg_rsp     (ng_l2cap_chan_p, u_int32_t, u_int16_t);

@@ -1,0 +1,32 @@
+diff --git a/sys/netgraph/bluetooth/hci/ng_hci_evnt.c b/sys/netgraph/bluetooth/hci/ng_hci_evnt.c
+index b6836b884..4ca2640d0 100644
+--- a/sys/netgraph/bluetooth/hci/ng_hci_evnt.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_evnt.c
+@@ -527,6 +527,15 @@ static int le_connection_complete(ng_hci_unit_p unit, struct mbuf *event)
+ 		con->state = NG_HCI_CON_W4_LP_CON_RSP;
+ 		ng_hci_con_timeout(con);
+ 
++		/* The upper layer that receives the indication is the one
++		 * that must receive the confirm. For BR/EDR the NOTIFY flag
++		 * is set when the LP_CON_RSP comes back, but an LE connection
++		 * is already complete at this point and the confirm is sent
++		 * below, before any response can arrive -- so set the flag
++		 * now or ng_hci_lp_con_cfm() silently drops it and the upper
++		 * layer never learns the connection exists. */
++		con->flags |= NG_HCI_CON_NOTIFY_ACL;
++
+ 		bcopy(&ep->address, &con->bdaddr, sizeof(con->bdaddr));
+ 		error = ng_hci_lp_con_ind(con, uclass);
+ 		if (error != 0) {
+@@ -591,6 +600,11 @@ le_event(ng_hci_unit_p unit, struct mbuf *event)
+ 	m_adj(event, sizeof(*lep));
+ 	switch(lep->subevent_code){
+ 	case NG_HCI_LEEV_CON_COMPL:
++	case NG_HCI_LEEV_ENH_CONN_COMPL:
++		/* The enhanced event shares the legacy layout for every
++		 * field le_connection_complete() reads (status, handle,
++		 * role, address type, address); the resolving-address
++		 * fields it inserts afterwards are not used here. */
+ 		le_connection_complete(unit, event);
+ 		break;
+ 	case NG_HCI_LEEV_ADVREP:

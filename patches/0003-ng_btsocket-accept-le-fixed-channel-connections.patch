@@ -1,0 +1,228 @@
+diff --git a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
+index 1f0c5f1b4..9378fc1a2 100644
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_l2cap.c
+@@ -212,6 +212,7 @@ static void ng_btsocket_l2cap_process_timeout (void *);
+ static ng_btsocket_l2cap_pcb_p     ng_btsocket_l2cap_pcb_by_addr(bdaddr_p, int);
+ static ng_btsocket_l2cap_pcb_p     ng_btsocket_l2cap_pcb_by_token(u_int32_t);
+ static ng_btsocket_l2cap_pcb_p     ng_btsocket_l2cap_pcb_by_cid (bdaddr_p, int,int);
++static ng_btsocket_l2cap_pcb_p     ng_btsocket_l2cap_pcb_by_idtype(bdaddr_p, int);
+ static int                         ng_btsocket_l2cap_result2errno(int);
+ 
+ static int ng_btsock_l2cap_addrtype_to_linktype(int addrtype);
+@@ -687,6 +688,95 @@ ng_btsocket_l2cap_process_l2ca_con_ind(struct ng_mesg *msg,
+ 
+ 	return (error);
+ } /* ng_btsocket_l2cap_process_l2ca_con_ind */
++
++/*
++ * Process L2CA_FixedInd message from the L2CAP layer. An LE link has
++ * been accepted and its fixed channels (ATT, SMP) created. For each
++ * fixed channel with a listening socket, create the connected child
++ * socket the way ng_btsocket_l2cap_process_l2ca_con_ind() does for
++ * dynamic channels, except that a fixed channel needs no L2CA
++ * response and no configuration phase: the child is OPEN on creation.
++ * Above the L2CAP layer a fixed channel is keyed by connection
++ * handle (the L2CAP layer rewrites the channel ID to the handle in
++ * both directions), so the child PCB carries the handle in its cid
++ * field, exactly like a locally initiated fixed-channel socket does.
++ */
++static int
++ng_btsocket_l2cap_process_l2ca_fixed_ind(struct ng_mesg *msg,
++		ng_btsocket_l2cap_rtentry_p rt)
++{
++	static const int fixed_idtypes[] = {
++		NG_L2CAP_L2CA_IDTYPE_ATT, NG_L2CAP_L2CA_IDTYPE_SMP };
++	ng_l2cap_l2ca_fixed_ind_ip	*ip = NULL;
++	ng_btsocket_l2cap_pcb_t		*pcb = NULL, *pcb1 = NULL;
++	int				 i;
++
++	if (msg->header.arglen != sizeof(*ip))
++		return (EMSGSIZE);
++
++	ip = (ng_l2cap_l2ca_fixed_ind_ip *)(msg->data);
++
++
++	mtx_lock(&ng_btsocket_l2cap_sockets_mtx);
++
++	for (i = 0; i < 2; i++) {
++		struct socket *so1;
++
++		pcb = ng_btsocket_l2cap_pcb_by_idtype(&rt->src,
++		    fixed_idtypes[i]);
++		if (pcb == NULL)
++			continue;
++
++		mtx_lock(&pcb->pcb_mtx);
++
++		CURVNET_SET(pcb->so->so_vnet);
++		so1 = sonewconn(pcb->so, 0);
++		CURVNET_RESTORE();
++		if (so1 == NULL) {
++			mtx_unlock(&pcb->pcb_mtx);
++			continue;
++		}
++
++		pcb1 = so2l2cap_pcb(so1);
++		KASSERT((pcb1 != NULL),
++("%s: pcb1 == NULL\n", __func__));
++
++		mtx_lock(&pcb1->pcb_mtx);
++
++		if (bcmp(&pcb->src, NG_HCI_BDADDR_ANY, sizeof(pcb->src)) != 0)
++			bcopy(&pcb->src, &pcb1->src, sizeof(pcb1->src));
++		else
++			bcopy(&rt->src, &pcb1->src, sizeof(pcb1->src));
++
++		pcb1->flags &= ~NG_BTSOCKET_L2CAP_CLIENT;
++
++		bcopy(&ip->bdaddr, &pcb1->dst, sizeof(pcb1->dst));
++		pcb1->dsttype = (ip->linktype == NG_HCI_LINK_LE_RANDOM)?
++		    BDADDR_LE_RANDOM : BDADDR_LE_PUBLIC;
++		pcb1->srctype = pcb->srctype;
++		pcb1->psm = 0;
++		pcb1->cid = ip->con_handle;
++		pcb1->idtype = fixed_idtypes[i];
++		pcb1->rt = rt;
++
++		/* Copy socket settings */
++		pcb1->imtu = pcb->imtu;
++		bcopy(&pcb->oflow, &pcb1->oflow, sizeof(pcb1->oflow));
++		pcb1->flush_timo = pcb->flush_timo;
++
++		pcb1->state = NG_BTSOCKET_L2CAP_OPEN;
++		soisconnected(pcb1->so);
++
++		mtx_unlock(&pcb1->pcb_mtx);
++		mtx_unlock(&pcb->pcb_mtx);
++		pcb1 = NULL;
++	}
++
++	mtx_unlock(&ng_btsocket_l2cap_sockets_mtx);
++
++	return (0);
++} /* ng_btsocket_l2cap_process_l2ca_fixed_ind */
++
+ /*Encryption Change*/
+ static int ng_btsocket_l2cap_process_l2ca_enc_change(struct ng_mesg *msg, ng_btsocket_l2cap_rtentry_p rt)
+ {
+@@ -1711,6 +1801,10 @@ ng_btsocket_l2cap_l2ca_msg_input(struct ng_mesg *msg, hook_p hook)
+ 		ng_btsocket_l2cap_process_l2ca_con_ind(msg, rt);
+ 		break;
+ 
++	case NGM_L2CAP_L2CA_FIXED_IND: /* L2CA_FixedInd indicator */
++		ng_btsocket_l2cap_process_l2ca_fixed_ind(msg, rt);
++		break;
++
+ 	case NGM_L2CAP_L2CA_CFG: /* L2CA_Config response */
+ 		ng_btsocket_l2cap_process_l2ca_cfg_req_rsp(msg, rt);
+ 		break;
+@@ -1788,6 +1882,7 @@ ng_btsocket_l2cap_input(void *context, int pending)
+ 			case NGM_L2CAP_L2CA_CON:
+ 			case NGM_L2CAP_L2CA_CON_RSP:
+ 			case NGM_L2CAP_L2CA_CON_IND:
++			case NGM_L2CAP_L2CA_FIXED_IND:
+ 			case NGM_L2CAP_L2CA_CFG:
+ 			case NGM_L2CAP_L2CA_CFG_RSP:
+ 			case NGM_L2CAP_L2CA_CFG_IND: 
+@@ -2089,6 +2184,7 @@ ng_btsocket_l2cap_bind(struct socket *so, struct sockaddr *nam,
+ 	ng_btsocket_l2cap_pcb_t	*pcb = NULL;
+ 	struct sockaddr_l2cap	*sa = (struct sockaddr_l2cap *) nam;
+ 	int			 psm, error = 0;
++	int			 idtype = 0;
+ 
+ 	if (ng_btsocket_l2cap_node == NULL) 
+ 		return (EINVAL);
+@@ -2105,6 +2201,24 @@ ng_btsocket_l2cap_bind(struct socket *so, struct sockaddr *nam,
+ 
+ 	psm = le16toh(sa->l2cap_psm);
+ 
++	/*
++	 * LE fixed channel binding. A full-size sockaddr_l2cap may carry
++	 * a fixed channel ID (ATT or SMP) and an LE address type instead
++	 * of a PSM. Record the channel as an idtype on the PCB; the
++	 * channel is implicit in an LE link and is bound to a concrete
++	 * connection when one is accepted (see L2CA_FixedInd).
++	 */
++	if (sa->l2cap_len == sizeof(*sa) && sa->l2cap_cid != 0) {
++		if (psm != 0 || sa->l2cap_bdaddr_type == BDADDR_BREDR)
++			return (EINVAL);
++		if (sa->l2cap_cid == NG_L2CAP_ATT_CID)
++			idtype = NG_L2CAP_L2CA_IDTYPE_ATT;
++		else if (sa->l2cap_cid == NG_L2CAP_SMP_CID)
++			idtype = NG_L2CAP_L2CA_IDTYPE_SMP;
++		else
++			return (EINVAL);
++	}
++
+ 	/* 
+ 	 * Check if other socket has this address already (look for exact
+ 	 * match PSM and bdaddr) and assign socket address if it's available.
+@@ -2116,7 +2230,8 @@ ng_btsocket_l2cap_bind(struct socket *so, struct sockaddr *nam,
+ 	mtx_lock(&ng_btsocket_l2cap_sockets_mtx);
+ 
+ 	LIST_FOREACH(pcb, &ng_btsocket_l2cap_sockets, next)
+-		if (psm != 0 && psm == pcb->psm &&
++		if (((psm != 0 && psm == pcb->psm) ||
++		     (idtype != 0 && idtype == pcb->idtype)) &&
+ 		    bcmp(&pcb->src, &sa->l2cap_bdaddr, sizeof(bdaddr_t)) == 0)
+ 			break;
+ 
+@@ -2126,6 +2241,9 @@ ng_btsocket_l2cap_bind(struct socket *so, struct sockaddr *nam,
+ 		if (pcb != NULL) {
+ 			bcopy(&sa->l2cap_bdaddr, &pcb->src, sizeof(pcb->src));
+ 			pcb->psm = psm;
++			pcb->idtype = idtype;
++			if (sa->l2cap_len == sizeof(*sa))
++				pcb->srctype = sa->l2cap_bdaddr_type;
+ 		} else
+ 			error = EINVAL;
+ 	} else
+@@ -2498,7 +2616,9 @@ ng_btsocket_l2cap_listen(struct socket *so, int backlog, struct thread *td)
+ 		error = EINVAL;
+ 		goto out;
+ 	}
+-	if (pcb->psm == 0) {
++	if (pcb->psm == 0 &&
++	    pcb->idtype != NG_L2CAP_L2CA_IDTYPE_ATT &&
++	    pcb->idtype != NG_L2CAP_L2CA_IDTYPE_SMP) {
+ 		solisten_proto_abort(so);
+ 		error = EADDRNOTAVAIL;
+ 		goto out;
+@@ -2731,6 +2851,36 @@ ng_btsocket_l2cap_pcb_by_addr(bdaddr_p bdaddr, int psm)
+ 	return ((p != NULL)? p : p1);
+ } /* ng_btsocket_l2cap_pcb_by_addr */
+ 
++/*
++ * Look for the socket that listens on the given fixed channel (idtype)
++ * and bdaddr. Returns exact or close match (if any), mirroring
++ * ng_btsocket_l2cap_pcb_by_addr(). Caller must hold
++ * ng_btsocket_l2cap_sockets_mtx.
++ */
++
++static ng_btsocket_l2cap_pcb_p
++ng_btsocket_l2cap_pcb_by_idtype(bdaddr_p bdaddr, int idtype)
++{
++	ng_btsocket_l2cap_pcb_p	p = NULL, p1 = NULL;
++
++	mtx_assert(&ng_btsocket_l2cap_sockets_mtx, MA_OWNED);
++
++	LIST_FOREACH(p, &ng_btsocket_l2cap_sockets, next) {
++		if (p->so == NULL || !SOLISTENING(p->so) ||
++		    p->psm != 0 || p->idtype != idtype)
++			continue;
++
++		if (bcmp(&p->src, bdaddr, sizeof(p->src)) == 0)
++			break;
++
++		if (bcmp(&p->src, NG_HCI_BDADDR_ANY, sizeof(p->src)) == 0)
++			p1 = p;
++	}
++
++	return ((p != NULL)? p : p1);
++} /* ng_btsocket_l2cap_pcb_by_idtype */
++
++
+ /*
+  * Look for the socket that has given token.
+  * Caller must hold ng_btsocket_l2cap_sockets_mtx.
